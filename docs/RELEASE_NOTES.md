@@ -1,3 +1,11 @@
+# 0.4.0
+
+- Go `files.Handler` 新增 `List`、`Stat` 和 `Open`。应用可以直接按当前用户权限查询目录和读取文件，无需注册 HTTP 路由。
+- `File` 支持 `io.ReaderAt`、`io.ReadSeekCloser` 和 `ReadRanges`。可以按需读取 ZIP 目录、流式计算摘要，或一次请求读取多个区间。
+- 文件读取会核对区间与实际长度。有修改时间时发送 `If-Unmodified-Since`，可调用 `Verify` 再次确认权限和元数据。遇到 `ErrFileChanged` 时应丢弃结果并重新打开文件。
+- 文件选择器及 Go 查询兼容 TOS 返回的 `/home/<用户>` 个人根和 `folderInfoAll` 缺失码 120。仍然检查共享目录、应用允许范围和逐级路径权限。
+- 浏览器 core 和 UI kit 同步发布 0.4.0，前端接口保持兼容。仅使用 Go 新功能时可以单独升级 Go 模块。
+
 # 0.3.2
 
 - 修复 Shell 内绝对定位的辅助标签使 iframe 外层页面溢出、连续滚动后标题栏消失的问题。

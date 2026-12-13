@@ -3,7 +3,9 @@ package files
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -55,10 +57,14 @@ func normal(r *http.Request) any {
 	}
 	panic("unexpected endpoint")
 }
-func request(h http.Handler, route, user string) *httptest.ResponseRecorder {
+func userRequest(route, user string) *http.Request {
 	r := httptest.NewRequest("GET", "http://nas"+route, nil)
 	r.Header.Set("Cookie", "TMSESSNAME="+user+"; X-Csrf-Token=csrf; userName="+user+"; unrelated=private")
 	r.Header.Set("X-Csrf-Token", "csrf")
+	return r
+}
+func request(h http.Handler, route, user string) *httptest.ResponseRecorder {
+	r := userRequest(route, user)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
@@ -183,7 +189,9 @@ func TestStatMissingLeafVersusErrors(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"missing", failed(104), 200, `"entry":null`}, {"denied", failed(90), 409, "FILE_ACCESS_DENIED"},
+		{"missing", failed(104), 200, `"entry":null`},
+		{"missing-source", failed(120), 200, `"entry":null`},
+		{"denied", failed(90), 409, "FILE_ACCESS_DENIED"},
 		{"expired", failed(117), 401, "TOS_SESSION_EXPIRED"}, {"malformed", map[string]any{"code": true}, 502, "FILE_UPSTREAM_INVALID"},
 		{"wrong-path", ok(item("/Volume1/docs/other", "file")), 502, "FILE_UPSTREAM_INVALID"},
 		{"link", ok(item("/Volume1/docs/a", "app_link")), 409, "FILE_ACCESS_DENIED"},
@@ -203,7 +211,7 @@ func TestStatMissingLeafVersusErrors(t *testing.T) {
 		h := fixture(t, Options{}, func(r *http.Request) any {
 			if r.URL.Query().Get("path") == "/Volume1/docs/sub" {
 				if kind == "missing" {
-					return failed(104)
+					return failed(120)
 				}
 				return ok(item("/Volume1/docs/sub", "app_link"))
 			}
@@ -300,5 +308,50 @@ func TestConfiguration(t *testing.T) {
 			h.Close()
 			t.Fatalf("invalid options accepted: %+v", o)
 		}
+	}
+}
+
+func TestPersonalHomeAndOpenBoundaries(t *testing.T) {
+	h := fixture(t, Options{}, func(r *http.Request) any {
+		if path.Base(r.URL.Path) == "homeList" {
+			return ok([]any{item("/home/alice", "folder"), item("/home", "folder")})
+		}
+		p := r.URL.Query().Get("path")
+		switch p {
+		case "/home/alice/link":
+			return ok(item(p, "app_link"))
+		case "/home/alice/unknown":
+			return ok(item(p, "file"))
+		case "/home/alice/missing":
+			return failed(120)
+		}
+		return normal(r)
+	})
+	r := userRequest("/api/process", "alice")
+	d, err := h.List(r, "/home/alice")
+	if err != nil || d.ParentPath != nil {
+		t.Fatalf("personal home: %+v, %v", d, err)
+	}
+	for p, code := range map[string]string{
+		"/home":                 "FILE_INVALID_PATH",
+		"/home/alice-other/a":   "FILE_ACCESS_DENIED",
+		"/home/alice/link/file": "FILE_ACCESS_DENIED",
+		"/home/alice":           "FILE_NOT_REGULAR",
+		"/home/alice/unknown":   "FILE_UPSTREAM_INVALID",
+		"/home/alice/missing":   "FILE_NOT_FOUND",
+	} {
+		f, err := h.Open(r, p)
+		if _, got := ErrorInfo(err); f != nil || got != code {
+			t.Fatalf("Open(%q): %v, want %s", p, err, code)
+		}
+	}
+	if _, err := h.Stat(r, "/home/alice/missing"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing file: %v", err)
+	}
+	r.Header.Set("Origin", "https://other.example")
+	if _, err := h.Open(r, "/home/alice/unknown"); err == nil {
+		t.Fatal("cross-origin open accepted")
+	} else if status, _ := ErrorInfo(err); status != 403 {
+		t.Fatal(err)
 	}
 }

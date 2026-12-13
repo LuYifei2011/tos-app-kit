@@ -24,21 +24,29 @@ type platformSession struct {
 	username    string
 }
 
-func (s *platformSession) call(ctx context.Context, endpoint string, query url.Values, out any) error {
+func (s *platformSession) request(ctx context.Context, endpoint, query string) (*http.Request, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.handler.platformURL+"/v2/fileManage/"+endpoint+"?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.handler.platformURL+"/v2/fileManage/"+endpoint+"?"+query, nil)
 	if err != nil {
-		return upstreamInvalid
+		return nil, upstreamInvalid
 	}
-	req.Header.Set("Accept", "application/json")
 	if err := s.credentials.Apply(req.Header); err != nil {
-		return err
+		return nil, err
 	}
 	if s.username != "" {
 		req.Header.Set("Cookie", req.Header.Get("Cookie")+"; "+s.username)
 	}
+	return req, nil
+}
+
+func (s *platformSession) call(ctx context.Context, endpoint string, query url.Values, out any) error {
+	req, err := s.request(ctx, endpoint, query.Encode())
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
 	res, err := s.handler.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -76,7 +84,7 @@ func (s *platformSession) call(ctx context.Context, endpoint string, query url.V
 		return expired
 	}
 	if !*envelope.Code {
-		if envelope.Number == 104 {
+		if endpoint == "folderInfoAll" && (envelope.Number == 104 || envelope.Number == 120) {
 			return missingLeaf
 		}
 		return accessDenied

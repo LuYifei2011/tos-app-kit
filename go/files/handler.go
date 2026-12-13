@@ -1,10 +1,12 @@
-// Package files is an opt-in, read-only NAS file-selection service for TOS 7.
+// Package files is an opt-in, read-only NAS file service for TOS 7.
 // Importing it does not register routes, open files, or start a server.
 package files
 
 import (
 	"context"
 	"errors"
+	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,7 +32,8 @@ type Options struct {
 	// PlatformURL defaults to http://127.0.0.1:8181. Only literal loopback hosts
 	// are accepted; redirects and environment proxies are never followed.
 	PlatformURL string
-	// RequestTimeout bounds the entire operation, including all upstream pages.
+	// RequestTimeout bounds each metadata operation (including all pages) and
+	// ReadAt or ReadRanges. A sequential download uses the opening request context instead.
 	// Zero defaults to 25 seconds.
 	RequestTimeout time.Duration
 	// MaxEntries limits a complete listing. Zero defaults to 100,000.
@@ -142,15 +145,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requested := query.Get("path")
-	if (requested == "" && endpoint == h.prefix+"/stat") || (requested != "" && !safePath(requested)) {
-		respondError(w, invalidPath)
+	if endpoint == h.prefix+"/stat" {
+		entry, err := h.Stat(r, requested)
+		// Only an explicitly missing leaf can be offered as a new save target.
+		if err != nil && !errors.Is(err, missingLeaf) {
+			respondError(w, err)
+			return
+		}
+		tosapp.WriteJSON(w, 200, StatResult{Entry: entry})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
-	defer cancel()
+	directory, err := h.List(r, requested)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
+	tosapp.WriteJSON(w, 200, directory)
+}
+
+func (h *Handler) connect(r *http.Request) (*platformSession, []Entry, error) {
 	var session *platformSession
 	var shares []Entry
-	_, err = tosapp.Authenticate(r.WithContext(ctx), func(ctx context.Context, credentials tosapp.Credentials) error {
+	_, err := tosapp.Authenticate(r, func(ctx context.Context, credentials tosapp.Credentials) error {
 		usernames := r.CookiesNamed("userName")
 		if len(usernames) > 1 {
 			return tosapp.ErrInvalidCredentials
@@ -163,85 +179,109 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		shares, err = session.shares(ctx)
 		return err
 	})
-	if err != nil {
-		respondError(w, err)
-		return
+	return session, shares, err
+}
+
+// Stat authenticates the request and checks every ancestor. Unlike the HTTP
+// save dialog, it returns an error matching fs.ErrNotExist for missing paths.
+func (h *Handler) Stat(r *http.Request, requested string) (*Entry, error) {
+	_, entry, err := h.lookup(r, requested)
+	return entry, err
+}
+
+func (h *Handler) lookup(r *http.Request, requested string) (*platformSession, *Entry, error) {
+	if !safePath(requested) {
+		return nil, nil, invalidPath
 	}
-	roots, err := session.roots(ctx, shares)
+	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	defer cancel()
+	session, shares, err := h.connect(r.WithContext(ctx))
 	if err != nil {
-		respondError(w, err)
-		return
+		return nil, nil, err
 	}
-	if requested == "" {
-		tosapp.WriteJSON(w, 200, Directory{Entries: roots})
-		return
+	entry, err := session.stat(ctx, shares, requested)
+	return session, entry, err
+}
+
+func (s *platformSession) stat(ctx context.Context, shares []Entry, requested string) (*Entry, error) {
+	roots, err := s.roots(ctx, shares)
+	if err != nil {
+		return nil, err
 	}
 	root := containingRoot(roots, requested)
 	if root == nil {
-		respondError(w, accessDenied)
-		return
+		return nil, accessDenied
 	}
-	if endpoint == h.prefix+"/stat" {
-		var entry *Entry
-		if requested == root.Path {
-			entry, err = session.directory(ctx, shares, requested)
-		} else {
-			_, err = session.directory(ctx, shares, path.Dir(requested))
-			if err == nil {
-				entry, err = session.info(ctx, requested)
-			}
-			// Only an explicit not-found for the leaf means a new save target. A missing
-			// or inaccessible parent must fail instead of authorizing a save location.
-			if errors.Is(err, missingLeaf) {
-				// directory() maps its missing parents to missingDirectory.
-				err = nil
-			}
-		}
-		if err != nil {
-			respondError(w, err)
-			return
-		}
-		tosapp.WriteJSON(w, 200, StatResult{Entry: entry})
-		return
+	if requested == root.Path {
+		return s.directory(ctx, shares, requested)
+	}
+	if _, err := s.directory(ctx, shares, path.Dir(requested)); err != nil {
+		return nil, err
+	}
+	return s.info(ctx, requested)
+}
+
+// List returns the full, checked directory listing or, for an empty path,
+// the current user's allowed roots. It never returns a partial listing.
+func (h *Handler) List(r *http.Request, requested string) (*Directory, error) {
+	if requested != "" && !safePath(requested) {
+		return nil, invalidPath
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	defer cancel()
+	session, shares, err := h.connect(r.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	roots, err := session.roots(ctx, shares)
+	if err != nil {
+		return nil, err
+	}
+	if requested == "" {
+		return &Directory{Entries: roots}, nil
+	}
+	root := containingRoot(roots, requested)
+	if root == nil {
+		return nil, accessDenied
 	}
 	directory, err := session.directory(ctx, shares, requested)
 	if err != nil {
-		respondError(w, err)
-		return
+		return nil, err
 	}
 	entries, err := session.list(ctx, requested)
 	if err != nil {
-		respondError(w, err)
-		return
+		return nil, err
 	}
 	var parent *string
 	if requested != root.Path {
 		p := path.Dir(requested)
 		parent = &p
 	}
-	tosapp.WriteJSON(w, 200, Directory{Directory: directory, ParentPath: parent, Entries: entries})
+	return &Directory{Directory: directory, ParentPath: parent, Entries: entries}, nil
 }
 
-// TOS shared paths use /VolumeN/<share>. System folders and the aggregate homes
-// root are not browse roots; user home subdirectories returned by TOS are valid.
+// Accept /VolumeN/<share> and /home/<user> only within roots returned by
+// homeList. Neither /home nor the aggregate homes folder is a browse root.
 func safePath(value string) bool {
 	if len(value) > 4096 || !utf8.ValidString(value) || !strings.HasPrefix(value, "/") || path.Clean(value) != value || strings.Contains(value, "\\") || strings.ContainsFunc(value, unicode.IsControl) {
 		return false
 	}
 	parts := strings.Split(value[1:], "/")
-	if len(parts) < 2 || !strings.HasPrefix(parts[0], "Volume") {
+	if len(parts) < 2 {
 		return false
 	}
-	volume := strings.TrimPrefix(parts[0], "Volume")
-	if volume == "" || strings.Trim(volume, "0123456789") != "" {
-		return false
+	if parts[0] != "home" {
+		volume, ok := strings.CutPrefix(parts[0], "Volume")
+		if !ok || volume == "" || strings.Trim(volume, "0123456789") != "" || (len(parts) == 2 && strings.EqualFold(parts[1], "homes")) {
+			return false
+		}
 	}
 	for _, part := range parts[1:] {
 		if part == "" || strings.HasPrefix(part, "@") || strings.EqualFold(part, "#recycle") {
 			return false
 		}
 	}
-	return !(len(parts) == 2 && strings.EqualFold(parts[1], "homes"))
+	return true
 }
 func inside(root, value string) bool { return root == value || strings.HasPrefix(value, root+"/") }
 func containingRoot(roots []Entry, value string) *Entry {
@@ -276,7 +316,29 @@ var (
 	changed             = &serviceError{409, "FILE_DIRECTORY_CHANGED", "Directory changed during listing; refresh and retry"}
 )
 
-func respondError(w http.ResponseWriter, err error) {
+func (e *serviceError) Is(target error) bool {
+	switch e {
+	case missingLeaf, missingDirectory:
+		return target == fs.ErrNotExist
+	case accessDenied:
+		return target == fs.ErrPermission
+	case invalidPath:
+		return target == fs.ErrInvalid
+	}
+	return false
+}
+
+// ErrorInfo returns the same HTTP status and stable code as the file service,
+// without including upstream details. A nil error returns 200 and an empty code.
+func ErrorInfo(err error) (status int, code string) {
+	if err == nil {
+		return http.StatusOK, ""
+	}
+	failure := classify(err)
+	return failure.status, failure.code
+}
+
+func classify(err error) *serviceError {
 	var failure *serviceError
 	switch {
 	case errors.Is(err, tosapp.ErrInvalidCredentials):
@@ -287,9 +349,20 @@ func respondError(w http.ResponseWriter, err error) {
 		failure = &serviceError{504, "FILE_TIMEOUT", "File service request timed out"}
 	case errors.Is(err, context.Canceled):
 		failure = &serviceError{408, "FILE_CANCELLED", "File service request was cancelled"}
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return upstreamInvalid
 	case errors.As(err, &failure):
+	case errors.Is(err, fs.ErrInvalid):
+		return &serviceError{400, "FILE_INVALID_RANGE", "Invalid read range or seek position"}
+	case errors.Is(err, fs.ErrClosed):
+		return &serviceError{409, "FILE_CLOSED", "File is closed"}
 	default:
 		failure = upstreamUnavailable
 	}
+	return failure
+}
+
+func respondError(w http.ResponseWriter, err error) {
+	failure := classify(err)
 	tosapp.WriteJSON(w, failure.status, map[string]string{"code": failure.code, "error": failure.message})
 }
