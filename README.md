@@ -49,7 +49,7 @@ TOS 接口使用当前登录用户的权限，与应用后端服务账号的文�
 
 文件选择接口从 v0.3.0 开始提供。已有后端或非 Go 应用可实现 HTTP 契约或传入自定义 `TosFileProvider`。
 
-v0.4.0 的 [Go 文件服务](go/files/README.md#在-go-后端读取文件) 还支持直接调用 `List`、`Stat`、`Open`。以当前用户身份顺序读取或用 `io.ReaderAt` 按需读取 NAS 文件，例如用 `zip.NewReader(f, f.Size())` 列出 ZIP 目录。无需注册 HTTP 路由，前端不会自动获得下载接口。
+v0.4.0 的 [Go 文件服务](go/files/README.md#在-go-后端读取文件) 还支持直接调用 `List`、`Stat`、`Open`。以当前用户身份顺序读取或用 `io.ReaderAt` 按需读取 NAS 文件，例如用 `zip.NewReader(f, f.Size())` 列出 ZIP 目录。无需注册 HTTP 路由，前端不会自动获得下载接口。[独立 Go 示例](examples/nas-read/README.md) 对比读取日志尾部、列出 ZIP 目录和计算完整摘要的传输量。
 
 ## 开发
 
